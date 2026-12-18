@@ -1,240 +1,206 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const VALID_STR = Buffer.from(' VALID\n');
-const INVALID_STR = Buffer.from(' INVALID\n');
+function validateAndFormatLine(lineBytes) {
+  let len = lineBytes.length;
+  let stripped = [];
+  let hasInvalidChar = false;
+  let leadingChars = [];
 
-const LOOKUP = new Uint32Array(256);
-for (let i = 0; i < 256; i++) {
-  LOOKUP[i] = 0x80000000;
-}
+  for (let i = 0; i < len; i++) {
+    let b = lineBytes[i];
+    if (b === 0x20) continue;
+    if (b >= 0x80) {
+      hasInvalidChar = true;
+    }
+    let isUpper = (b >= 0x41 && b <= 0x5A);
+    let isLower = (b >= 0x61 && b <= 0x7A);
 
-for (let c = 48; c <= 57; c++) {
-  LOOKUP[c] = (1 << 24) | ((c - 48) << 16) | 10;
-}
-for (let c = 65; c <= 90; c++) {
-  LOOKUP[c] = (2 << 24) | ((c - 55) << 16) | 100;
-}
-for (let c = 97; c <= 122; c++) {
-  LOOKUP[c] = (2 << 24) | ((c - 87) << 16) | 100;
+    if (leadingChars.length < 2) {
+      if (isUpper) {
+        leadingChars.push(b);
+      } else if (isLower) {
+        leadingChars.push(b - 0x20);
+      } else {
+        leadingChars.push(b);
+      }
+    }
+
+    if (isLower) {
+      b = b - 0x20;
+    }
+    if (!((b >= 0x41 && b <= 0x5A) || (b >= 0x30 && b <= 0x39))) {
+      hasInvalidChar = true;
+    }
+    stripped.push(b);
+  }
+
+  let prefix = "XX";
+  if (leadingChars.length >= 2 &&
+      leadingChars[0] >= 0x41 && leadingChars[0] <= 0x5A &&
+      leadingChars[1] >= 0x41 && leadingChars[1] <= 0x5A) {
+    prefix = String.fromCharCode(leadingChars[0]) + String.fromCharCode(leadingChars[1]);
+  }
+
+  let sLen = stripped.length;
+  if (hasInvalidChar || sLen < 15 || sLen > 34) {
+    return prefix + " INVALID\n";
+  }
+
+  let c0 = stripped[0];
+  let c1 = stripped[1];
+  let c2 = stripped[2];
+  let c3 = stripped[3];
+
+  if (!(c0 >= 0x41 && c0 <= 0x5A && c1 >= 0x41 && c1 <= 0x5A && c2 >= 0x30 && c2 <= 0x39 && c3 >= 0x30 && c3 <= 0x39)) {
+    return prefix + " INVALID\n";
+  }
+
+  for (let i = 4; i < sLen; i++) {
+    let cb = stripped[i];
+    if (!((cb >= 0x41 && cb <= 0x5A) || (cb >= 0x30 && cb <= 0x39))) {
+      return prefix + " INVALID\n";
+    }
+  }
+
+  // Mod-97 checksum with rearranged first 4 characters
+  let rearranged = [];
+  for (let i = 4; i < sLen; i++) rearranged.push(stripped[i]);
+  for (let i = 0; i < 4; i++) rearranged.push(stripped[i]);
+
+  let rem = 0;
+  for (let i = 0; i < rearranged.length; i++) {
+    let b = rearranged[i];
+    if (b >= 0x41 && b <= 0x5A) {
+      let val = b - 0x41 + 10;
+      let d1 = Math.floor(val / 10);
+      let d2 = val % 10;
+      rem = (rem * 10 + d1) % 97;
+      rem = (rem * 10 + d2) % 97;
+    } else {
+      let d = b - 0x30;
+      rem = (rem * 10 + d) % 97;
+    }
+  }
+
+  if (rem === 1) {
+    return prefix + " VALID\n";
+  } else {
+    return prefix + " INVALID\n";
+  }
 }
 
 function processBuffer(buf) {
-  let offset = 0;
-  const len = buf.length;
+  let outChunks = [];
+  let start = 0;
+  let len = buf.length;
 
   if (len >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {
-    offset = 3;
+    start = 3;
   }
 
-  let outCapacity = 65536;
-  let outBuf = Buffer.allocUnsafe(outCapacity);
-  let outLen = 0;
+  let lineStart = start;
+  let hasLines = false;
 
-  function ensureOut(additional) {
-    if (outLen + additional > outCapacity) {
-      outCapacity = Math.max(outCapacity * 2, outLen + additional + 65536);
-      const newBuf = Buffer.allocUnsafe(outCapacity);
-      outBuf.copy(newBuf, 0, 0, outLen);
-      outBuf = newBuf;
-    }
-  }
-
-  let strippedLen = 0;
-  let bad = 0;
-  let c0 = 0, c1 = 0;
-  let hasC0 = false, hasC1 = false;
-  let headVal = 0;
-  let bodyRem = 0;
-  let bodyPos = 0;
-  let crPending = false;
-
-  function emitCandidate() {
-    let prefixCode1 = 88;
-    let prefixCode2 = 88;
-
-    if (hasC0 && hasC1) {
-      prefixCode1 = c0;
-      prefixCode2 = c1;
-    }
-
-    let isValid = 0;
-    if (bad === 0 && strippedLen >= 15 && strippedLen <= 34) {
-      if ((bodyRem * 27 + headVal) % 97 === 1) {
-        isValid = 1;
+  for (let i = start; i < len; i++) {
+    if (buf[i] === 0x0A) {
+      hasLines = true;
+      let lineEnd = i;
+      if (lineEnd > lineStart && buf[lineEnd - 1] === 0x0D) {
+        lineEnd--;
       }
-    }
-
-    ensureOut(13);
-    outBuf[outLen++] = prefixCode1;
-    outBuf[outLen++] = prefixCode2;
-    if (isValid) {
-      VALID_STR.copy(outBuf, outLen);
-      outLen += 7;
-    } else {
-      INVALID_STR.copy(outBuf, outLen);
-      outLen += 9;
-    }
-
-    strippedLen = 0;
-    bad = 0;
-    hasC0 = false;
-    hasC1 = false;
-    headVal = 0;
-    bodyRem = 0;
-    bodyPos = 0;
-  }
-
-  let i = offset;
-  while (i < len) {
-    const b = buf[i++];
-
-    if (crPending) {
-      if (b === 10) {
-        crPending = false;
-        emitCandidate();
-        continue;
-      } else {
-        strippedLen++;
-        bad = 1;
-        if (strippedLen === 1) { c0 = 13; hasC0 = true; }
-        else if (strippedLen === 2) { c1 = 13; hasC1 = true; }
-        crPending = false;
-      }
-    }
-
-    if (b === 10) {
-      emitCandidate();
-      continue;
-    }
-
-    if (b === 13) {
-      crPending = true;
-      continue;
-    }
-
-    if (b === 32) {
-      continue;
-    }
-
-    const info = LOOKUP[b];
-    const type = info >>> 24;
-    const val = (info >>> 16) & 0xFF;
-
-    strippedLen++;
-
-    if (strippedLen === 1) {
-      if (type === 2) {
-        c0 = b & ~32;
-        hasC0 = true;
-        headVal = val;
-      } else {
-        bad = 1;
-      }
-    } else if (strippedLen === 2) {
-      if (type === 2) {
-        c1 = b & ~32;
-        hasC1 = true;
-        headVal = headVal * 100 + val;
-      } else {
-        bad = 1;
-      }
-    } else if (strippedLen === 3 || strippedLen === 4) {
-      if (type === 1) {
-        headVal = headVal * 10 + val;
-      } else {
-        bad = 1;
-      }
-    } else {
-      if (type === 1) {
-        bodyRem = bodyRem * 10 + val;
-      } else if (type === 2) {
-        bodyRem = bodyRem * 100 + val;
-      } else {
-        bad = 1;
-      }
-      bodyPos++;
-      if ((bodyPos & 1) === 0) {
-        bodyRem %= 97;
-      }
+      let lineBytes = buf.subarray(lineStart, lineEnd);
+      outChunks.push(validateAndFormatLine(lineBytes));
+      lineStart = i + 1;
     }
   }
 
-  if (crPending) {
-    strippedLen++;
-    bad = 1;
-    if (strippedLen === 1) { c0 = 13; hasC0 = true; }
-    else if (strippedLen === 2) { c1 = 13; hasC1 = true; }
+  if (lineStart < len || (len > 0 && buf[len - 1] === 0x0A)) {
+    if (lineStart <= len) {
+      if (lineStart < len) {
+        hasLines = true;
+        let lineEnd = len;
+        if (lineEnd > lineStart && buf[lineEnd - 1] === 0x0D) {
+          lineEnd--;
+        }
+        let lineBytes = buf.subarray(lineStart, lineEnd);
+        outChunks.push(validateAndFormatLine(lineBytes));
+      }
+    }
+  } else if (!hasLines && len === start) {
+    return "";
   }
 
-  const endedWithNewline = (len > 0 && buf[len - 1] === 10);
-  const hadBOMOnly = (offset === 3 && len === 3);
-
-  if (!endedWithNewline && len > offset && !hadBOMOnly) {
-    emitCandidate();
+  if (!hasLines && len > start) {
+    let lineEnd = len;
+    if (lineEnd > start && buf[lineEnd - 1] === 0x0D) {
+      lineEnd--;
+    }
+    let lineBytes = buf.subarray(start, lineEnd);
+    outChunks.push(validateAndFormatLine(lineBytes));
   }
 
-  return outBuf.subarray(0, outLen);
+  return outChunks.join('');
 }
 
-function run() {
-  const inputDirEnv = process.env.MAKEFUN_INPUT_DIR;
-  const outputDirEnv = process.env.MAKEFUN_OUTPUT_DIR;
+function main() {
+  let inputDir = process.env.MAKEFUN_INPUT_DIR;
+  if (!inputDir || inputDir === '') {
+    inputDir = '/input';
+  }
+  let outputDir = process.env.MAKEFUN_OUTPUT_DIR;
+  if (!outputDir || outputDir === '') {
+    outputDir = '/output';
+  }
 
-  const inputDir = (inputDirEnv && inputDirEnv !== '') ? inputDirEnv : '/input';
-  const outputDir = (outputDirEnv && outputDirEnv !== '') ? outputDirEnv : '/output';
-
-  let useStdin = false;
+  let useFileMode = false;
   let entries = [];
-
   try {
-    const stat = fs.statSync(inputDir);
-    if (!stat.isDirectory()) {
-      useStdin = true;
-    } else {
-      const rawEntries = fs.readdirSync(inputDir, { withFileTypes: true });
-      for (const entry of rawEntries) {
-        const name = entry.name;
+    let stat = fs.statSync(inputDir);
+    if (stat.isDirectory()) {
+      let rawEntries = fs.readdirSync(inputDir, { withFileTypes: true });
+      for (let ent of rawEntries) {
+        let name = ent.name;
         if (name.endsWith('.in')) {
-          const fullPath = path.join(inputDir, name);
+          let fullPath = path.join(inputDir, name);
           try {
-            const entryStat = fs.statSync(fullPath);
-            if (entryStat.isFile()) {
+            let targetStat = fs.statSync(fullPath);
+            if (targetStat.isFile()) {
               entries.push({ name, fullPath });
             }
-          } catch {}
+          } catch (e) {}
         }
       }
-      if (entries.length === 0) {
-        useStdin = true;
+      if (entries.length > 0) {
+        useFileMode = true;
       }
     }
-  } catch {
-    useStdin = true;
-  }
+  } catch (e) {}
 
-  if (useStdin) {
+  if (useFileMode) {
     try {
-      const inputBuf = fs.readFileSync(0);
-      const outputBuf = processBuffer(inputBuf);
-      fs.writeSync(1, outputBuf);
-    } catch {}
-    return;
-  }
+      fs.mkdirSync(outputDir, { recursive: true });
+    } catch (e) {}
 
-  try {
-    fs.mkdirSync(outputDir, { recursive: true });
-  } catch {}
-
-  for (const entry of entries) {
+    for (let entry of entries) {
+      let outName = entry.name.slice(0, -3) + '.out';
+      let outPath = path.join(outputDir, outName);
+      let buf;
+      try {
+        buf = fs.readFileSync(entry.fullPath);
+      } catch (e) {
+        continue;
+      }
+      let result = processBuffer(buf);
+      fs.writeFileSync(outPath, result);
+    }
+  } else {
     try {
-      const inputBuf = fs.readFileSync(entry.fullPath);
-      const outputBuf = processBuffer(inputBuf);
-      const outName = entry.name.slice(0, -3) + '.out';
-      const outPath = path.join(outputDir, outName);
-      fs.writeFileSync(outPath, outputBuf);
-    } catch {}
+      let buf = fs.readFileSync(0);
+      let result = processBuffer(buf);
+      process.stdout.write(result);
+    } catch (e) {}
   }
 }
 
-run();
+main();
